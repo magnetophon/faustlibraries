@@ -95,7 +95,9 @@ declare peak_compression_gain_mono_db author "Bart Brouns";
 declare peak_compression_gain_mono_db license "GPLv3";
 
 peak_compression_gain_mono_db(strength,thresh,att,rel,knee,prePost) =
-  abs : ba.bypass1(prePost,si.onePoleSwitching(att,rel)) : ba.linear2db : gain_computer(strength,thresh,knee) : ba.bypass1((prePost !=1),si.onePoleSwitching(rel,att))
+  abs : ba.bypass1(prePost,si.onePoleSwitching(att,rel)) : ba.linear2db
+  : gain_computer(strength,thresh,knee)
+  : ba.bypass1((prePost !=1),ba.db2linear:si.onePoleSwitching(rel,att): ba.linear2db)
 with {
   gain_computer(strength,thresh,knee,level) =
     select3((level>(thresh-(knee/2)))+(level>(thresh+(knee/2))),
@@ -162,8 +164,9 @@ peak_compression_gain_N_chan_db(strength,thresh,att,rel,knee,prePost,link,1) =
 // and then crossfade between that and each channel's own gain reduction,
 // to link/unlink channels
 peak_compression_gain_N_chan_db(strength,thresh,att,rel,knee,prePost,link,N) =
-  par(i, N, peak_compression_gain_mono_db(strength,thresh,att,rel,knee,prePost))
-  <: (si.bus(N),(ba.parallelMin(N) <: si.bus(N))) : ro.interleave(N,2) : par(i,N,(it.interpolate_linear(link)));
+  si.bus(N)  <: (si.bus(N) , (par(i, N, abs):ba.parallelMax(N) <: si.bus(N)))
+  : ro.interleave(N,2) : par(i,N,(it.interpolate_linear(link)))
+  : par(i, N, peak_compression_gain_mono_db(strength,thresh,att,rel,knee,prePost));
 
 
 //--------------------`(co.)FFcompressor_N_chan`-------------------
@@ -375,19 +378,22 @@ FBFFcompressor_N_chan(strength,thresh,att,rel,knee,prePost,link,FBFF,meter,N) =
 declare RMS_compression_gain_mono_db author "Bart Brouns";
 declare RMS_compression_gain_mono_db license "GPLv3";
 
-RMS_compression_gain_mono_db(strength,thresh,att,rel,knee,prePost) =
-  RMS(rel) : ba.bypass1(prePost,si.onePoleSwitching(att,0)) : ba.linear2db : gain_computer(strength,thresh,knee) : ba.bypass1((prePost!=1),si.onePoleSwitching(0,att))  
-  with {
-    gain_computer(strength,thresh,knee,level) =
-      select3((level>(thresh-(knee/2)))+(level>(thresh+(knee/2))),
+RMS_compression_gain_mono_db(strength,thresh,att,rel,RMStime,knee,prePost) =
+  RMS(RMStime)
+  : ba.bypass1(prePost,si.onePoleSwitching(att,rel)): ba.linear2db
+  : gain_computer(strength,thresh,knee)
+  : ba.bypass1((prePost!=1), ba.db2linear:si.onePoleSwitching(rel,att): ba.linear2db)
+with {
+  gain_computer(strength,thresh,knee,level) =
+    select3((level>(thresh-(knee/2)))+(level>(thresh+(knee/2))),
             0,
             ((level-thresh+(knee/2)) : pow(2)/(2*max(ma.EPSILON,knee))),
             (level-thresh))
-      : max(0)*-strength;
-    RMS(time) = ba.slidingRMS(s) with {
-      s = ba.sec2samp(time):int:max(1);
-    };
+    : max(0)*-strength;
+  RMS(time) = ba.slidingRMS(s) with {
+    s = ba.sec2samp(time):int:max(1);
   };
+};
 
 //--------------------`(co.)RMS_compression_gain_N_chan_db`-------------------
 // RMS N channels dynamic range compressor gain computer with dB output.
@@ -435,12 +441,13 @@ RMS_compression_gain_mono_db(strength,thresh,att,rel,knee,prePost) =
 declare RMS_compression_gain_N_chan_db author "Bart Brouns";
 declare RMS_compression_gain_N_chan_db license "GPLv3";
 
-RMS_compression_gain_N_chan_db(strength,thresh,att,rel,knee,prePost,link,1) =
-  RMS_compression_gain_mono_db(strength,thresh,att,rel,knee,prePost);
+RMS_compression_gain_N_chan_db(strength,thresh,att,rel,RMStime,knee,prePost,link,1) =
+  RMS_compression_gain_mono_db(strength,thresh,att,rel,RMStime,knee,prePost);
 
-RMS_compression_gain_N_chan_db(strength,thresh,att,rel,knee,prePost,link,N) =
-  par(i,N,RMS_compression_gain_mono_db(strength,thresh,att,rel,knee,prePost))
-  <: (si.bus(N),(ba.parallelMin(N) <: si.bus(N))) : ro.interleave(N,2) : par(i,N,(it.interpolate_linear(link)));
+RMS_compression_gain_N_chan_db(strength,thresh,att,rel,RMStime,knee,prePost,link,N) =
+  si.bus(N) <: (si.bus(N),(par(i, N, abs):ba.parallelMax(N) <: si.bus(N)))
+  : ro.interleave(N,2) : par(i,N,(it.interpolate_linear(link)))
+  : par(i,N,RMS_compression_gain_mono_db(strength,thresh,att,rel,RMStime,knee,prePost));
 
 
 //--------------------`(co.)RMS_FBFFcompressor_N_chan`-------------------
@@ -499,10 +506,11 @@ RMS_compression_gain_N_chan_db(strength,thresh,att,rel,knee,prePost,link,N) =
 declare RMS_FBFFcompressor_N_chan author "Bart Brouns";
 declare RMS_FBFFcompressor_N_chan license "GPLv3";
 
-RMS_FBFFcompressor_N_chan(strength,thresh,att,rel,knee,prePost,link,FBFF,meter,N) =
+RMS_FBFFcompressor_N_chan(strength,thresh,att,rel,RMStime,knee,prePost,link,FBFF,meter,N) =
   si.bus(N) <: si.bus(N*2):
   (
-    ((ro.interleave(N,2) : par(i,N*2,abs) :par(i,N,it.interpolate_linear(FBFF)) : RMS_compression_gain_N_chan_db(strength*(1+((FBFF*-1)+1)),thresh,att,rel,knee,prePost,link,N)),si.bus(N))
+    ((ro.interleave(N,2) : par(i,N*2,abs) :par(i,N,it.interpolate_linear(FBFF))
+      : RMS_compression_gain_N_chan_db(strength*(1+((FBFF*-1)+1)),thresh,att,rel,RMStime,knee,prePost,link,N)),si.bus(N))
     : (ro.interleave(N,2) : par(i,N,(meter: ba.db2linear)*_))
   )
   ~ si.bus(N);
@@ -563,8 +571,8 @@ RMS_FBFFcompressor_N_chan(strength,thresh,att,rel,knee,prePost,link,FBFF,meter,N
 declare RMS_FBcompressor_peak_limiter_N_chan author "Bart Brouns";
 declare RMS_FBcompressor_peak_limiter_N_chan license "GPLv3";
 
-RMS_FBcompressor_peak_limiter_N_chan(strength,thresh,threshLim,att,rel,knee,link,meter,meterLim,N) =
-  (((RMS_compression_gain_N_chan_db(strength,thresh,att,rel,knee,0,link,N)),si.bus(N)) : ro.interleave(N,2) : par(i,N,(meter : ba.db2linear)*_) : FFcompressor_N_chan(1,threshLim,0,att:min(rel),knee*0.5,0,link,meterLim,N))
+RMS_FBcompressor_peak_limiter_N_chan(strength,thresh,threshLim,att,rel,RMStime,knee,link,meter,meterLim,N) =
+  (((RMS_compression_gain_N_chan_db(strength,thresh,att,rel,RMStime,knee,1,link,N)),si.bus(N)) : ro.interleave(N,2) : par(i,N,(meter : ba.db2linear)*_) : FFcompressor_N_chan(1,threshLim,0,att:min(rel),knee*0.5,1,link,meterLim,N))
   ~ si.bus(N);
 
 
@@ -717,8 +725,8 @@ peak_compression_gain_N_chan(strength,thresh,att,rel,knee,prePost,link,N) =
 declare RMS_compression_gain_mono author "Bart Brouns";
 declare RMS_compression_gain_mono license "GPLv3";
 
-RMS_compression_gain_mono(strength,thresh,att,rel,knee,prePost) =
-  RMS_compression_gain_mono_db(strength,thresh,att,rel,knee,prePost):ba.db2linear;
+RMS_compression_gain_mono(strength,thresh,att,rel,RMStime,knee,prePost) =
+  RMS_compression_gain_mono_db(strength,thresh,att,rel,RMStime,knee,prePost):ba.db2linear;
 
 
 //--------------------`(co.)RMS_compression_gain_N_chan`-------------------
@@ -767,8 +775,8 @@ RMS_compression_gain_mono(strength,thresh,att,rel,knee,prePost) =
 declare RMS_compression_gain_N_chan author "Bart Brouns";
 declare RMS_compression_gain_N_chan license "GPLv3";
 
-RMS_compression_gain_N_chan(strength,thresh,att,rel,knee,prePost,link,N) =
-  RMS_compression_gain_N_chan_db(strength,thresh,att,rel,knee,prePost,link,N)
+RMS_compression_gain_N_chan(strength,thresh,att,rel,RMStime,knee,prePost,link,N) =
+  RMS_compression_gain_N_chan_db(strength,thresh,att,rel,RMStime,knee,prePost,link,N)
   : par(i, N, ba.db2linear);
 
 
